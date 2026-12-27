@@ -1,7 +1,7 @@
 {
-    "version": "R2026-12-21-Alpha",
+    "version": "R2026-12-27-Alpha",
     "download_url": "https://www.bilibili.com/video/BV1BBUJzZEyj",
-    "update_log": "1.在模组下载后会对文件进行检验",
+    "update_log": "1.新增模组管理与存档备份功能\n2.扩展自动化安装支持的类型\n3.修复下载模组与目标模组不同的错误",
     "game_info": {
         "method": "offline",
         "version": "2.61"

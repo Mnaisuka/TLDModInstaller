@@ -6,6 +6,8 @@ from pathlib import PurePosixPath, PureWindowsPath, Path
 from urllib.parse import unquote, urlparse
 from queue import Queue, Empty
 from datetime import date
+from manager import ModManager, get_information_data, trash
+from datetime import datetime, timezone
 import os
 import re
 import time
@@ -801,7 +803,9 @@ def get_release_files(proxy, owner, repo, tags=None):
 
 
 def format_file_size(size: int, precision: int = 2):
-    """将字节数转换为人类可读的文件大小"""
+    """字节格式化"""
+    if size == 0:
+        return "没有获取到文件大小"
     if not isinstance(size, (int, float)) or size < 0:
         raise ValueError("文件大小必须是非负数字")
     if not isinstance(precision, int) or not 0 <= precision <= 6:
@@ -919,8 +923,9 @@ def download_file(
                                     last_percent = percent
                                     if progress_callback:
                                         try:
+                                            t = f"({format_file_size(downloaded_size)}/{format_file_size(expected_size)})"
                                             progress_callback(
-                                                f"下载中 {percent}% - {save_path.name}"
+                                                f"下载中 {percent}% {t} - {save_path.name}"
                                             )
                                         except Exception as callback_error:
                                             print(f"下载进度回调失败：{callback_error}")
@@ -1222,6 +1227,142 @@ def zipfile_install(zip_file, mods_dir):
         return False, f"{type(e).__name__}: {e}"
 
 
+
+def _7zipfile_install(file_path, mods_dir):
+    try:
+        # 获取压缩包文件列表
+        result = subprocess.run(
+            [PATH_7Z, "l", "-slt", "--", file_path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+        infos = []
+        mod_dirs = set()
+
+        for block in result.stdout.split("\n\n"):
+            info = {}
+
+            for line in block.splitlines():
+                if " = " in line:
+                    key, value = line.split(" = ", 1)
+                    info[key] = value
+
+            name = info.get("Path")
+
+            if not name or name == file_path:
+                continue
+
+            # 识别 7z 目录
+            is_dir = "D" in info.get("Attributes", "").split()
+
+            name = name.replace("\\", "/")
+
+            infos.append((name, is_dir))
+
+            if not is_dir and name.lower().endswith((".dll", ".modcomponent")):
+                mod_dirs.add(os.path.dirname(name))
+
+        if not mod_dirs:
+            return False, "压缩包中没有找到 DLL 或 MODCOMPONENT 文件。"
+
+        # 只保留最外层 MOD 目录，避免重复解压
+        mod_dirs = {
+            d
+            for d in mod_dirs
+            if not any(
+                d != other and d.startswith(other + "/")
+                for other in mod_dirs
+            )
+        }
+
+        selected_files = []
+
+        for name, is_dir in infos:
+            for mod_dir in mod_dirs:
+                if mod_dir:
+                    if not name.startswith(mod_dir + "/"):
+                        continue
+
+                    relative_path = name[len(mod_dir):].lstrip("/")
+                else:
+                    relative_path = name
+
+                if not relative_path:
+                    continue
+
+                # 路径安全检查
+                parts = relative_path.split("/")
+
+                if (
+                    os.path.isabs(relative_path)
+                    or ".." in parts
+                    or ":" in parts[0]
+                ):
+                    continue
+
+                selected_files.append((name, relative_path, is_dir))
+                break
+
+        if not selected_files:
+            return False, "没有找到可解压的文件。"
+
+        os.makedirs(mods_dir, exist_ok=True)
+
+        extracted_files = []
+
+        # 使用临时目录解压，避免压缩包路径影响目标目录
+        with tempfile.TemporaryDirectory() as temp_dir:
+
+            for name, relative_path, is_dir in selected_files:
+                if is_dir:
+                    continue
+
+                result = subprocess.run(
+                    [
+                        PATH_7Z,
+                        "e",
+                        "-y",
+                        "-so",
+                        "--",
+                        file_path,
+                        name,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+
+                target_path = os.path.join(
+                    mods_dir,
+                    *relative_path.split("/")
+                )
+
+                # 防止目标文件路径与目录冲突
+                if os.path.isdir(target_path):
+                    return False, f"目标路径已存在同名目录：{target_path}"
+
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+
+                with open(target_path, "wb") as f:
+                    f.write(result.stdout)
+
+                extracted_files.append(relative_path)
+
+        return True, [
+            os.path.basename(file)
+            for file in extracted_files
+        ]
+
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 def check_update():
     VERSION_URL = (
         "https://raw.githubusercontent.com/Mnaisuka/TLDModInstaller/main/version"
@@ -1388,6 +1529,11 @@ def offline_install_mods(target_game_path):
                 shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
             else:
                 shutil.copy2(src_path, dst_path)
+        launcher.add_log(
+            "=" * 30,
+            level="DEBUG",
+            module="None",
+        )
         launcher.add_log(
             "离线模组安装成功，请启动游戏确认模组状态。",
             level="SUCCESS",
@@ -1608,6 +1754,33 @@ def custom_install_mods():
     input_text.focus_set()
 
 
+def open_mod_manager():
+    launcher.toggle_tool_panel()
+    mods_path = Path(game_path) / "Mods"
+    if not mods_path.exists():
+        messagebox.showerror("错误", "未检测到Mods目录")
+        return
+    window = tk.Toplevel(launcher.root)
+    style = ttk.Style(window)
+    launcher.root.withdraw()
+    style.theme_use("vista")
+
+    def on_close():
+        print("子窗口关闭了")
+        window.destroy()
+        style.theme_use("clam")
+        launcher.root.deiconify()
+        launcher.root.lift()
+
+    window.protocol("WM_DELETE_WINDOW", on_close)
+
+    ModManager(
+        window,
+        mods_path=str(mods_path),
+        information=get_information_data(),
+    )
+
+
 def install_mods_worker(mod_list=None):
     game_dir = Path(game_path)
     mods_dir = game_dir / "Mods"
@@ -1643,8 +1816,36 @@ def install_mods_worker(mod_list=None):
                 if len(args) == 3:
                     tags = args[2]
 
-                # 获取模组文件列表
-                model_info = request_with_proxy(get_release_files, owner, repo, tags)
+                if "Download" in model_data:
+                    try:
+                        _file_name = os.path.basename(
+                            unquote(urlparse(model_data["Download"]).path)
+                        )
+                        _file_ext = os.path.splitext(_file_name)[1]
+                    except Exception:
+                        _file_ext = None
+
+                    if _file_ext == ".dll" or _file_ext == ".modcomponent":
+                        print("单文件不使用 get_release_files", _file_ext)
+                        s = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        model_info = [
+                            {
+                                "file_name": _file_name,
+                                "file_time": s,
+                                "file_size": 0,
+                                "download_url": model_data["Download"],
+                                "file_suffix": _file_ext,
+                                "file_digest": None,
+                            }
+                        ]
+                    else:
+                        model_info = request_with_proxy(
+                            get_release_files, owner, repo, tags
+                        )
+                else:
+                    model_info = request_with_proxy(
+                        get_release_files, owner, repo, tags
+                    )
 
                 if not model_info:
                     launcher.add_log(
@@ -1662,16 +1863,16 @@ def install_mods_worker(mod_list=None):
                 )
 
                 for file in model_info:
-                    file_name = file["file_name"]
+                    _file_name = file["file_name"]
                     file_size = format_file_size(file["file_size"])
 
                     launcher.add_log(
-                        f"正在下载模组 {model_name}：{file_name}（{file_size}）",
+                        f"正在下载模组 {model_name}：{_file_name}（{file_size}）",
                         level="INFO",
                         module="下载",
                     )
 
-                    download_path = download_dir / file_name
+                    download_path = download_dir / _file_name
                     suffix = file["file_suffix"].lower()
                     download_succeeded = False
 
@@ -1695,34 +1896,50 @@ def install_mods_worker(mod_list=None):
                             raise RuntimeError("下载函数未返回有效结果")
                         if file.get("file_digest"):
                             launcher.add_log(
-                                f"文件校验通过：{file_name}",
+                                f"文件校验通过：{_file_name}",
                                 level="INFO",
                                 module="校验",
                             )
                         download_succeeded = True
                         launcher.add_log(
-                            f"模组 {model_name} 下载成功：{file_name}",
+                            f"模组 {model_name} 下载成功：{_file_name}",
                             level="INFO",
                             module="下载",
                         )
 
                         # 自动安装支持的文件格式
-                        if suffix in (".dll", ".modcomponent", ".json", ".txt", ".zip"):
-                            # zipfile_install
-                            if suffix == ".zip":
+                        supported = (
+                            ".dll",
+                            ".modcomponent",
+                            ".json",
+                            ".txt",
+                            ".zip",
+                            ".xml",
+                        )
+                        if PATH_7Z != False:
+                            supported += (".rar", ".7z")
+                            print("已扩展格式支持", supported)
+                        if suffix in supported:
+                            if suffix == ".zip" or suffix == ".rar" or suffix == ".7z":
                                 launcher.add_log(
-                                    f"正在解压模组文件：{file_name}",
+                                    f"正在解压模组文件：{_file_name}",
                                     level="INFO",
                                     module="解压",
                                 )
-                                success, zip_files = zipfile_install(
-                                    str(download_path),
-                                    str(mods_dir),
-                                )
+                                if suffix == ".zip":
+                                    success, zip_files = zipfile_install(
+                                        str(download_path),
+                                        str(mods_dir),
+                                    )
+                                else:
+                                    success, zip_files = _7zipfile_install(
+                                        str(download_path),
+                                        str(mods_dir),
+                                    )
 
                                 if success is True:
                                     launcher.add_log(
-                                        f"模组压缩包解压成功：{file_name}",
+                                        f"模组压缩包解压成功：{_file_name}",
                                         level="SUCCESS",
                                         module="解压",
                                     )
@@ -1733,15 +1950,17 @@ def install_mods_worker(mod_list=None):
                                             module="解压",
                                         )
                                     launcher.add_log(
-                                        f"模组文件安装成功：{file_name}",
+                                        f"模组文件安装成功：{_file_name}",
                                         level="SUCCESS",
                                         module="安装",
                                     )
+                                    print("删除压缩包文件", download_path)
+                                    if not trash(download_path):
+                                        print("删除压缩包失败", download_path)
                                 else:
                                     raise RuntimeError(
-                                        f"压缩包安装失败：{file_name}（{zip_files}）"
+                                        f"压缩包安装失败：{_file_name}（{zip_files}）"
                                     )
-
                             else:
                                 result = move_file(
                                     str(download_path),
@@ -1750,7 +1969,7 @@ def install_mods_worker(mod_list=None):
 
                                 if result is True:
                                     launcher.add_log(
-                                        f"模组文件安装成功：{file_name}",
+                                        f"模组文件安装成功：{_file_name}",
                                         level="SUCCESS",
                                         module="安装",
                                     )
@@ -1762,7 +1981,7 @@ def install_mods_worker(mod_list=None):
                             mod_has_manual_files = True
 
                             launcher.add_log(
-                                f"文件格式不支持自动安装，请手动安装：{file_name}",
+                                f"文件格式不支持自动安装，请手动安装：{_file_name}",
                                 level="WARNING",
                                 module="安装",
                             )
@@ -1770,13 +1989,13 @@ def install_mods_worker(mod_list=None):
                     except Exception as e:
                         mod_failed = True
                         if not download_succeeded:
-                            message = f"模组文件下载失败：{file_name}（{e}）"
+                            message = f"模组文件下载失败：{_file_name}（{e}）"
                             module = "下载"
                         elif suffix == ".zip":
-                            message = f"模组压缩包解压或安装失败：{file_name}（{e}）"
+                            message = f"模组压缩包解压或安装失败：{_file_name}（{e}）"
                             module = "解压"
                         else:
-                            message = f"模组文件安装失败：{file_name}（{e}）"
+                            message = f"模组文件安装失败：{_file_name}（{e}）"
                             module = "安装"
                         launcher.add_log(
                             message,
@@ -1869,7 +2088,11 @@ def install_mods_worker(mod_list=None):
                 level="WARNING",
                 module="安装",
             )
-
+        launcher.add_log(
+            "=" * 30,
+            level="DEBUG",
+            module="None",
+        )
         launcher.add_log(
             "模组安装任务已完成，请启动游戏确认安装情况。",
             level=(
@@ -2144,23 +2367,74 @@ def _install_melonloader_worker(target_game_path):
 
 
 def open_archiving():
-        launcher.toggle_tool_panel()
-        path = os.path.expanduser("~/AppData/Local/Hinterland")
-        if not os.path.isdir(path):
-            launcher.add_log(
-                f"未找到存档目录：{path}",
-                level="WARNING",
-                module="存档",
-            )
-            return
-        try:
-            os.startfile(path)
-        except OSError as exc:
-            launcher.add_log(
-                f"打开存档目录失败：{exc}",
-                level="ERROR",
-                module="存档",
-            )
+    launcher.toggle_tool_panel()
+    path = os.path.expanduser("~/AppData/Local/Hinterland")
+    if not os.path.isdir(path):
+        launcher.add_log(
+            f"未找到存档目录：{path}",
+            level="WARNING",
+            module="存档",
+        )
+        return
+    try:
+        os.startfile(path)
+    except OSError as exc:
+        launcher.add_log(
+            f"打开存档目录失败：{exc}",
+            level="ERROR",
+            module="存档",
+        )
+
+
+def backup_archiving():
+    launcher.toggle_tool_panel()
+
+    threading.Thread(
+        target=_backup_archiving,
+        daemon=True,
+    ).start()
+
+
+def _backup_archiving():
+    path = Path.home() / "AppData" / "Local" / "Hinterland"
+
+    if not path.is_dir():
+        launcher.add_log(
+            f"未找到存档目录：{path}",
+            level="WARNING",
+            module="存档",
+        )
+        return
+
+    try:
+        archive_dir = Path(game_path) / "Archives"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+
+        filename = datetime.now().strftime("%Y年%m月%d日 - %H时%M分%S秒") + ".zip"
+
+        archive_path = archive_dir / filename
+
+        with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for root, dirs, files in os.walk(path):
+                for file in files:
+                    file_path = Path(root) / file
+                    arcname = file_path.relative_to(path)
+                    zf.write(file_path, arcname)
+
+        launcher.add_log(
+            f"存档备份成功：{archive_path}",
+            level="INFO",
+            module="存档",
+        )
+
+        messagebox.showinfo("提示", f"存档备份成功：{archive_path}")
+
+    except OSError as exc:
+        launcher.add_log(
+            f"备份存档失败：{exc}",
+            level="ERROR",
+            module="存档",
+        )
 
 
 def set_download_title(progress_text):
@@ -2171,6 +2445,7 @@ def set_download_title(progress_text):
             pass
 
     launcher.post_ui(update_title)
+
 
 def reset_download_title():
     def update_title():
@@ -2187,6 +2462,7 @@ def update_i10ns():
     threading.Thread(
         target=_update_i10ns_worker, daemon=True, name="i10n-update"
     ).start()
+
 
 def _update_i10ns_worker():
     files = [
@@ -2387,6 +2663,7 @@ def check_melonloader_installed(select_path):
         else:
             install_melonLoader(game_path)
 
+
 # ======================================================
 # 程序入口
 # ======================================================
@@ -2404,6 +2681,22 @@ if __name__ == "__main__":
     allow_installation = False
     loader_ready = False
     predetermined = None
+
+    # 初始化7Z
+    PATH_7Z = False
+    _7z = Path(__file__).parent / "Plugins" / "7z.exe"
+    if (_7z).is_file():
+        try:
+            r = subprocess.run([str(_7z)], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and "7-Zip" in r.stdout:
+                PATH_7Z = _7z
+                print("7Z初始化", PATH_7Z)
+            else:
+                print("7z初始化", "未知的文件")
+        except:
+            print("7z初始化", "未知的错误")
+    else:
+        print("7z初始化", "文件不存在")
 
     # 创建窗口
     base_window_title = "TLD模组安装程序"
@@ -2437,14 +2730,30 @@ if __name__ == "__main__":
     )
 
     launcher.add_tool(
+        "模组管理",
+        open_mod_manager,
+        tooltip="查看或卸载已安装的模组",
+    )
+
+    launcher.add_tool(
+        "打开存档",
+        open_archiving,
+        tooltip="打开游戏存档目录",
+    )
+
+    launcher.add_tool(
+        "存档备份",
+        backup_archiving,
+        tooltip="备份至游戏目录 Archives 文件夹中",
+    )
+
+    launcher.add_tool(
         "支持作者",
         lambda: webbrowser.open("https://afdian.com/a/mnaisuka/plan"),
         "如果对你有帮助的话，也可以请我喝一杯奶茶哦",
     )
 
-
     launcher.add_log("正在检测游戏安装目录。", level="INFO", module="启动")
-
 
     # 优先使用上次保存的路径；无效时再尝试 Steam 注册表检测。
     game_path = launcher.load_saved_game_path()
@@ -2469,8 +2778,8 @@ if __name__ == "__main__":
     launcher.event_select_game_path = check_melonloader_installed
 
     # 当前版本号
-    CURRENT_VERSION = "R2026-12-21-Alpha"
+    CURRENT_VERSION = "R2026-12-27-Alpha"
     # 检查更新
     threading.Thread(target=check_update, daemon=True).start()
     # 启动程序
-    launcher.run()  # pyinstaller -F -w --clean main.py
+    launcher.run()  # pyinstaller -F -w --clean main.py --add-data "Plugins;Plugins"
