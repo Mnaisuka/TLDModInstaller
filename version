@@ -1,7 +1,7 @@
 {
-    "version": "R2026-12-27-Alpha",
+    "version": "R2027-01-01-Alpha",
     "download_url": "https://pan.quark.cn/s/cad96553a756",
-    "update_log": "1.新增模组管理与存档备份功能\n2.扩展自动安装支持的类型\n3.修复下载模组与目标模组不同的错误",
+    "update_log": "1.修复自动汉化文件缺失的问题",
     "game_info": {
         "method": "offline",
         "version": "2.61"

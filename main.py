@@ -1227,7 +1227,6 @@ def zipfile_install(zip_file, mods_dir):
         return False, f"{type(e).__name__}: {e}"
 
 
-
 def _7zipfile_install(file_path, mods_dir):
     try:
         # 获取压缩包文件列表
@@ -1274,10 +1273,7 @@ def _7zipfile_install(file_path, mods_dir):
         mod_dirs = {
             d
             for d in mod_dirs
-            if not any(
-                d != other and d.startswith(other + "/")
-                for other in mod_dirs
-            )
+            if not any(d != other and d.startswith(other + "/") for other in mod_dirs)
         }
 
         selected_files = []
@@ -1288,7 +1284,7 @@ def _7zipfile_install(file_path, mods_dir):
                     if not name.startswith(mod_dir + "/"):
                         continue
 
-                    relative_path = name[len(mod_dir):].lstrip("/")
+                    relative_path = name[len(mod_dir) :].lstrip("/")
                 else:
                     relative_path = name
 
@@ -1298,11 +1294,7 @@ def _7zipfile_install(file_path, mods_dir):
                 # 路径安全检查
                 parts = relative_path.split("/")
 
-                if (
-                    os.path.isabs(relative_path)
-                    or ".." in parts
-                    or ":" in parts[0]
-                ):
+                if os.path.isabs(relative_path) or ".." in parts or ":" in parts[0]:
                     continue
 
                 selected_files.append((name, relative_path, is_dir))
@@ -1338,10 +1330,7 @@ def _7zipfile_install(file_path, mods_dir):
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
 
-                target_path = os.path.join(
-                    mods_dir,
-                    *relative_path.split("/")
-                )
+                target_path = os.path.join(mods_dir, *relative_path.split("/"))
 
                 # 防止目标文件路径与目录冲突
                 if os.path.isdir(target_path):
@@ -1354,10 +1343,7 @@ def _7zipfile_install(file_path, mods_dir):
 
                 extracted_files.append(relative_path)
 
-        return True, [
-            os.path.basename(file)
-            for file in extracted_files
-        ]
+        return True, [os.path.basename(file) for file in extracted_files]
 
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
@@ -1822,6 +1808,7 @@ def install_mods_worker(mod_list=None):
                             unquote(urlparse(model_data["Download"]).path)
                         )
                         _file_ext = os.path.splitext(_file_name)[1]
+                        _file_ext = _file_ext.lower()
                     except Exception:
                         _file_ext = None
 
@@ -2035,19 +2022,10 @@ def install_mods_worker(mod_list=None):
                 )
 
                 try:
-                    os.startfile(str(download_dir))
+                    os.startfile(str(Path("Downloads")))
                 except Exception as e:
                     launcher.add_log(
                         f"无法打开下载目录：{e}",
-                        level="WARNING",
-                        module="文件",
-                    )
-
-                try:
-                    subprocess.Popen(["explorer", "/select,", skipped_files[0]])
-                except Exception as e:
-                    launcher.add_log(
-                        f"无法定位待安装文件：{e}",
                         level="WARNING",
                         module="文件",
                     )
@@ -2427,7 +2405,7 @@ def _backup_archiving():
             module="存档",
         )
 
-        messagebox.showinfo("提示", f"存档备份成功：{archive_path}")
+        launcher.post_ui(lambda: messagebox.showinfo("提示", f"存档备份成功：{archive_path}"))
 
     except OSError as exc:
         launcher.add_log(
@@ -2465,10 +2443,15 @@ def update_i10ns():
 
 
 def _update_i10ns_worker():
-    files = [
-        Path(game_path) / "Mods" / "ModComponentTranslations.json",
-        Path(game_path) / "Mods" / "ModSettingsChineseLocalization.json",
-    ]
+    if (Path(game_path) / "Mods" / "ModChineseLocalization.json").exists():
+        files = [
+            Path(game_path) / "Mods" / "ModChineseLocalization.json"
+        ]
+    else:
+        files = [
+            Path(game_path) / "Mods" / "ModComponentTranslations.json",
+            Path(game_path) / "Mods" / "ModSettingsChineseLocalization.json",
+        ]
 
     # 检查文件是否存在
     missing = [file for file in files if not file.is_file()]
@@ -2684,19 +2667,22 @@ if __name__ == "__main__":
 
     # 初始化7Z
     PATH_7Z = False
-    _7z = Path(__file__).parent / "Plugins" / "7z.exe"
-    if (_7z).is_file():
-        try:
-            r = subprocess.run([str(_7z)], capture_output=True, text=True, timeout=5)
-            if r.returncode == 0 and "7-Zip" in r.stdout:
-                PATH_7Z = _7z
-                print("7Z初始化", PATH_7Z)
-            else:
-                print("7z初始化", "未知的文件")
-        except:
-            print("7z初始化", "未知的错误")
-    else:
-        print("7z初始化", "文件不存在")
+    def init_7z():
+        global PATH_7Z
+        _7z = Path(__file__).parent / "Plugins" / "7z.exe"
+        if (_7z).is_file():
+            try:
+                r = subprocess.run([str(_7z)], capture_output=True, text=True, timeout=5)
+                if r.returncode == 0 and "7-Zip" in r.stdout:
+                    PATH_7Z = _7z
+                    print("7Z已初始化", PATH_7Z)
+                else:
+                    print("7z初始化", "未知的文件")
+            except:
+                print("7z初始化", "未知的错误")
+        else:
+            print("7z初始化", "文件不存在")
+    threading.Thread(target=init_7z, daemon=True).start()
 
     # 创建窗口
     base_window_title = "TLD模组安装程序"
@@ -2778,7 +2764,7 @@ if __name__ == "__main__":
     launcher.event_select_game_path = check_melonloader_installed
 
     # 当前版本号
-    CURRENT_VERSION = "R2026-12-27-Alpha"
+    CURRENT_VERSION = "R2027-01-01-Alpha"
     # 检查更新
     threading.Thread(target=check_update, daemon=True).start()
     # 启动程序

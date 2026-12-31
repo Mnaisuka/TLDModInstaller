@@ -730,7 +730,6 @@ class ModManager:
 
 
 def trash(path):
-    """将文件或目录移动到 Windows 回收站，成功返回 True。"""
     if not os.path.exists(path):
         raise FileNotFoundError(path)
 
